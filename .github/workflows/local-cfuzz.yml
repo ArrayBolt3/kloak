@@ -32,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       fuzz_seconds:
-        description: 'Per-fuzzer time budget in seconds'
+        description: 'Total fuzzing time budget in seconds'
         required: false
         default: '600'
   pull_request:
