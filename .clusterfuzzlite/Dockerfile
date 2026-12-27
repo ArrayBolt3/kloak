@@ -16,11 +16,13 @@
 ##   https://github.com/google/oss-fuzz/tree/master/infra/base-images/base-builder
 ##   https://google.github.io/oss-fuzz/getting-started/new-project-guide/
 ##
-## Digest sha256:6dd7113e... resolved from the 'latest' tag via the
-## registry manifest API docker-content-digest header (verification
-## step, not trust source):
-##   https://gcr.io/v2/oss-fuzz-base/base-builder/manifests/latest
-FROM gcr.io/oss-fuzz-base/base-builder@sha256:6dd7113e000cf047f96c612ae9d960629578c319e7c78a9f67833bc95b80f0c3
+## Digest resolved from the 'ubuntu-20-04' tag via the registry manifest
+## API docker-content-digest header (verification step, not trust source):
+##   https://gcr.io/v2/oss-fuzz-base/base-builder/manifests/ubuntu-20-04
+##
+## The ubuntu-20-04 tag matches clusterfuzzlite-run-fuzzers:v1's ABI
+## (glibc 2.31); :latest is Ubuntu 24.04 and does not match.
+FROM gcr.io/oss-fuzz-base/base-builder:ubuntu-20-04@sha256:97f9605bdd8c4dd314036b5e04cce8c4a4c789a24a98d800e8edcf5d71a032a0
 
 ## Install kloak's build deps. The base image is Ubuntu-based, so
 ## apt works. wayland-protocols + libwayland-bin are needed for the
