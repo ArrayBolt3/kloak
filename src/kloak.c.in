@@ -465,6 +465,7 @@ static void parse_esc_key_str(const char *esc_key_str) {
     }
 
     esc_key_list_len++;
+    assert(esc_key_list_len > 0);
     esc_key_list = safe_reallocarray(esc_key_list, esc_key_list_len,
       sizeof(uint32_t *));
     esc_key_sublist_len = safe_reallocarray(esc_key_sublist_len,

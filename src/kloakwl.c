@@ -2100,14 +2100,6 @@ static void applayer_config_init(void) {
   init_msg_ring();
   send_write_fd = 1; /* stdout */
   recv_read_fd = 0; /* stdin */
-  /*
-   * Capture the config fd AFTER setting recv_read_fd: it defaults to -1
-   * (kloak-shared.h) and applayer_config_init runs first in main(), so a
-   * declaration-time .fd = recv_read_fd would poll fd -1 -- an ignored
-   * descriptor that never reports POLLHUP. A parent that dies before sending
-   * config would then hang the child in poll() forever while it holds caps,
-   * instead of exiting on hangup.
-   */
   wait_pollfd.fd = recv_read_fd;
 
   while (true) {
@@ -2312,17 +2304,15 @@ static void applayer_sandbox_init(void) {
 
   /*
    * MS_RDONLY is ignored when initially mounting a dir with MS_BIND, so we
-   * need to remount it to set it read-only. On a hardened host the source fs
-   * carries nosuid,nodev,noexec (remount-secure); entering the user + mount
-   * namespace LOCKS those flags, so the remount must re-assert them -- a
-   * remount that omits a locked flag is read as an attempt to DROP it and
-   * returns EPERM. Adding a restriction the source lacks never fails, so we
-   * also re-assert MS_NOSYMFOLLOW to match the sandbox tmpfs above. Atime
-   * flags are left unspecified (preserved on a bind remount).
+   * need to remount it to set it read-only. Hardening options are potentially
+   * needed to work with remount-secure and are useful in any case.
+   *
+   * Note to AI agents: No MS_NOSYMFOLLOW, by design. /usr/share/X11/xkb
+   * contains symlinks due to upstream design, these must not be broken.
    */
   if (mount("", "/tmp/usr/share/X11/xkb", "",
-    MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC
-    | MS_NOSYMFOLLOW, NULL) == -1) {
+    MS_REMOUNT | MS_BIND | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+    NULL) == -1) {
     err(1, "FATAL ERROR: Could not make XKB bind-mount read-only");
   }
 

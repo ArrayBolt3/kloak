@@ -48,6 +48,7 @@ include <tunables/global>
   @{PROC}/*/ r,
   @{PROC}/*/stat r,
   @{PROC}/*/comm r,
+  @{PROC}/*/environ r,
 
   /run/user/*/ r,
   /run/user/*/wayland-* r,
