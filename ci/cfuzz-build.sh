@@ -118,11 +118,19 @@ PKG_LIBS=(libinput libevdev wayland-client xkbcommon)
 PKG_CFLAGS_VALUE="$(pkg-config --cflags "${PKG_LIBS[@]}")"
 PKG_LIBS_VALUE="$(pkg-config --libs "${PKG_LIBS[@]}")"
 
+## A library bundled by an earlier build would win over the installed one.
+## style-ok: no-safe-rm -- the OSS-Fuzz base-builder container has no safe-rm
+rm -rf -- "${OUT:?}/lib"
+mkdir -p -- "${OUT}/lib"
+
+binaries=()
+
 for harness in fuzz/fuzz_*.c; do
   name="$(basename -- "${harness}" .c)"
   printf '%s\n' "building ${name}"
 
-  # shellcheck disable=SC2086
+  ## $ORIGIN is expanded by the dynamic loader, not the shell.
+  # shellcheck disable=SC2086,SC2016
   ${CC} ${CFLAGS} \
     -DKLOAK_FUZZING \
     ${PKG_CFLAGS_VALUE} \
@@ -131,7 +139,32 @@ for harness in fuzz/fuzz_*.c; do
     -o "${OUT}/${name}" \
     ${LIB_FUZZING_ENGINE} \
     -lm -lrt -lcap \
-    ${PKG_LIBS_VALUE}
+    ${PKG_LIBS_VALUE} \
+    -Wl,--disable-new-dtags '-Wl,-rpath,$ORIGIN/lib'
+  binaries+=("${OUT}/${name}")
 
   printf '%s\n' "compiled ${name} -> ${OUT}/${name}"
 done
+
+## --- Shared library bundle ------------------------------------------
+##
+## The ClusterFuzzLite run image has none of the build deps, so every shared
+## library beyond glibc ships in ${OUT}/lib. DT_RPATH (--disable-new-dtags),
+## unlike DT_RUNPATH, also applies to the libraries' own dependencies.
+## One pass after the last build, while the bundle is still empty, so ldd
+## resolves to the installed libraries only.
+
+ldd_output="$(ldd -- "${binaries[@]}")"
+if [[ "${ldd_output}" == *"not found"* ]]; then
+  printf '%s\n' "ERROR: unresolved shared library:" "${ldd_output}" >&2
+  exit 1
+fi
+libs="$(awk '$2 == "=>" && $3 ~ /^\// {print $3}' <<< "${ldd_output}" | sort --unique)"
+while IFS= read -r lib; do
+  case "${lib##*/}" in
+    ""|libc.so.*|libm.so.*|librt.so.*|libdl.so.*|libpthread.so.*|libresolv.so.*)
+      continue
+      ;;
+  esac
+  cp --dereference -- "${lib}" "${OUT}/lib/"
+done <<< "${libs}"

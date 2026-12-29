@@ -16,41 +16,37 @@
 ## libFuzzer treats as a crash; harnessing it cleanly needs an
 ## upstream refactor.
 ##
-## Two sanitizer jobs in parallel, mirrored by event-gated PR
-## variants (currently commented out per the bootstrap pattern -
-## see helper-scripts' local-python-fuzz.yml):
-##   - batch-address:   AddressSanitizer (OOB, UAF, double-free).
-##   - batch-undefined: UndefinedBehaviorSanitizer (signed overflow,
-##                       null-deref, alignment, strict-aliasing).
-##                       Relevant because kloak's Makefile already
-##                       hardens via -ftrapv etc.; UBSan extends
-##                       that coverage to the fuzz corpus.
+## Two sanitizer jobs in parallel; a pull request gets a short run, the
+## schedule and manual dispatch a long one:
+##   - address:   AddressSanitizer (OOB, UAF, double-free).
+##   - undefined: UndefinedBehaviorSanitizer (signed overflow,
+##                null-deref, alignment, strict-aliasing). Relevant because
+##                kloak's Makefile already hardens via -ftrapv etc.; UBSan
+##                extends that coverage to the fuzz corpus.
 ##
 ## Reference: https://google.github.io/clusterfuzzlite/running-clusterfuzzlite/github-actions/
 
 name: Fuzz
 
 on:
-  ## Manual-only until the ClusterFuzzLite build setup is verified
-  ## green at least once. Once that lands, uncomment the
-  ## pull_request and schedule blocks below.
   workflow_dispatch:
     inputs:
       fuzz_seconds:
-        description: 'Per-fuzzer time budget in seconds (batch job)'
+        description: 'Total fuzzing time budget in seconds'
         required: false
         default: '600'
-  ## pull_request:
-  ##   branches: [master]
-  ##   paths:
-  ##     - 'src/**'
-  ##     - 'protocol/**'
-  ##     - 'fuzz/**'
-  ##     - '.clusterfuzzlite/**'
-  ##     - 'ci/cfuzz-*.sh'
-  ##     - '.github/workflows/local-cfuzz.yml'
-  ## schedule:
-  ##   - cron: '30 3 * * *'
+  pull_request:
+    branches: [master]
+    paths:
+      - 'src/**'
+      - 'protocol/**'
+      - 'fuzz/**'
+      - 'scripts/src-transform'
+      - '.clusterfuzzlite/**'
+      - 'ci/cfuzz-*.sh'
+      - '.github/workflows/local-cfuzz.yml'
+  schedule:
+    - cron: '30 3 * * *'
 
 ## Default-deny at workflow level; jobs that need more redeclare.
 ## See agents/github-actions.md G-A-006.
@@ -62,69 +58,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  ## ----- PR-trigger jobs (commented out until first green run) -----
-  ##
-  ## pr-address:
-  ##   name: ClusterFuzzLite PR fuzz (address)
-  ##   if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-  ##   runs-on: ubuntu-latest
-  ##   timeout-minutes: 30
-  ##   permissions:
-  ##     contents: read
-  ##     security-events: write
-  ##   steps:
-  ##     - name: Checkout repository
-  ##       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-  ##       with:
-  ##         persist-credentials: false
-  ##     - name: Build fuzzers
-  ##       uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1  # v1
-  ##       with:
-  ##         language: c
-  ##         sanitizer: address
-  ##     - name: Run fuzzers (code-change)
-  ##       uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1  # v1
-  ##       with:
-  ##         github-token: ${{ secrets.GITHUB_TOKEN }}
-  ##         fuzz-seconds: 60
-  ##         mode: 'code-change'
-  ##         sanitizer: address
-  ##         output-sarif: true
-  ##
-  ## pr-undefined:
-  ##   name: ClusterFuzzLite PR fuzz (undefined)
-  ##   if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-  ##   runs-on: ubuntu-latest
-  ##   timeout-minutes: 30
-  ##   permissions:
-  ##     contents: read
-  ##     security-events: write
-  ##   steps:
-  ##     - name: Checkout repository
-  ##       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-  ##       with:
-  ##         persist-credentials: false
-  ##     - name: Build fuzzers
-  ##       uses: google/clusterfuzzlite/actions/build_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1  # v1
-  ##       with:
-  ##         language: c
-  ##         sanitizer: undefined
-  ##     - name: Run fuzzers (code-change)
-  ##       uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1  # v1
-  ##       with:
-  ##         github-token: ${{ secrets.GITHUB_TOKEN }}
-  ##         fuzz-seconds: 60
-  ##         mode: 'code-change'
-  ##         sanitizer: undefined
-  ##         output-sarif: true
-
-  batch-address:
-    name: ClusterFuzzLite batch fuzz (address)
+  address:
+    name: ClusterFuzzLite (address)
     ## CI runs only where we enabled it; ANDed with the existing guard.
     ## Unset variable -> skipped, no runner, run stays green.
     if: >-
       vars.CI_ENABLED_ORG_AI_ASSISTED == 'true'
-      && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -146,22 +86,22 @@ jobs:
           language: c
           sanitizer: address
 
-      - name: Run fuzzers (batch)
+      - name: Run fuzzers
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1  # v1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          fuzz-seconds: ${{ github.event.inputs.fuzz_seconds || '600' }}
-          mode: 'batch'
+          fuzz-seconds: ${{ github.event.inputs.fuzz_seconds || (github.event_name == 'pull_request' && '60' || '600') }}
+          mode: ${{ github.event_name == 'pull_request' && 'code-change' || 'batch' }}
           sanitizer: address
           output-sarif: true
 
-  batch-undefined:
-    name: ClusterFuzzLite batch fuzz (undefined)
+  undefined:
+    name: ClusterFuzzLite (undefined)
     ## CI runs only where we enabled it; ANDed with the existing guard.
     ## Unset variable -> skipped, no runner, run stays green.
     if: >-
       vars.CI_ENABLED_ORG_AI_ASSISTED == 'true'
-      && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -178,12 +118,15 @@ jobs:
         with:
           language: c
           sanitizer: undefined
+          ## The check wants at least 168 UBSan calls per binary; these small
+          ## harnesses have about 10. The address job checks the same harnesses.
+          bad-build-check: false
 
-      - name: Run fuzzers (batch)
+      - name: Run fuzzers
         uses: google/clusterfuzzlite/actions/run_fuzzers@884713a6c30a92e5e8544c39945cd7cb630abcd1  # v1
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          fuzz-seconds: ${{ github.event.inputs.fuzz_seconds || '600' }}
-          mode: 'batch'
+          fuzz-seconds: ${{ github.event.inputs.fuzz_seconds || (github.event_name == 'pull_request' && '60' || '600') }}
+          mode: ${{ github.event_name == 'pull_request' && 'code-change' || 'batch' }}
           sanitizer: undefined
           output-sarif: true

@@ -1,4 +1,4 @@
-#!/usr/bin/python3 -suB
+#!/usr/bin/python3 -Bsu
 
 ## Copyright (C) 2025 - 2025 ENCRYPTED SUPPORT LLC <adrelanos@whonix.org>
 ## See the file COPYING for copying conditions.
@@ -62,11 +62,12 @@ import sys
 import subprocess
 import re
 import socket
+import stat
 import struct
 import logging
 import time
 from pathlib import Path
-from typing import Pattern, Match, NoReturn
+from typing import Pattern, Match, NoReturn, TextIO
 
 logging.basicConfig(
     format="%(funcName)s: %(levelname)s: %(message)s", level=logging.INFO
@@ -87,6 +88,32 @@ known_compositor_list: list[str] = [
 ]
 
 kloak_env_save_str: str = "/run/kloak_wl_compositor_data"
+
+## The values written to the kloak_env_save_str systemd EnvironmentFile are derived from an
+## WAYLAND_DISPLAY is the basename of a socket file the unprivileged owner created, so it is
+## user-controlled. systemd reads the EnvironmentFile line by line as KEY=value, so a newline in
+## the value would inject an attacker-chosen assignment into the root kloak.service environment
+## (Whonix/kloak#59). A filename may legally contain any byte but '/' and NUL, so require the
+## wayland-<name> shape with a newline-free charset: re.fullmatch anchors the whole value and
+## re.DOTALL is not set, so an embedded or trailing newline is rejected. (XDG_RUNTIME_DIR is NOT
+## validated here -- it is no longer read from any user-controlled source; see scan() for how it
+## is derived from the kernel-authoritative owner uid instead.)
+wayland_display_re: Pattern = re.compile(r"wayland-[A-Za-z0-9._-]+")
+
+
+def write_env_line(output_file: TextIO, key: str, value: str) -> None:
+    """
+    Write one KEY=value line to the kloak_env_save_str systemd EnvironmentFile. Both dynamic
+    values are safe by construction -- XDG_RUNTIME_DIR is derived from the kernel owner uid and
+    WAYLAND_DISPLAY is charset-validated (wayland_display_re) -- so a value that could break out
+    of its line here is a logic error, not untrusted input: assert the EnvironmentFile invariant
+    (no line break, no NUL) as a backstop.
+    """
+
+    assert "\n" not in value
+    assert "\r" not in value
+    assert "\0" not in value
+    print(f"{key}={value}", file=output_file)
 
 
 def wlsortmorph(obj: tuple[str, str]) -> str:
@@ -120,8 +147,11 @@ def wlsortmorph(obj: tuple[str, str]) -> str:
 
 def query_sock_pid(sock_path: str) -> str | None:
     """
-    Given a path to a UNIX socket, returns the PID of the program listening on
-    it.
+    Given a path to a UNIX socket, return the PID of the program listening on it,
+    taken from the kernel SO_PEERCRED credentials (vouched by the kernel, not
+    asserted by the peer). The peer uid is deliberately NOT used: SO_PEERCRED
+    freezes it at listen() time, so a compositor that drops privileges after
+    listen() (e.g. a kiosk started as root) would report a stale uid.
     """
 
     try:
@@ -260,31 +290,29 @@ def scan(do_log: bool) -> bool:
         log_error(do_log, "No Wayland compositors found on active VT!")
         return False
 
-    xdg_runtime_dir_set: set[str] = set()
+    ## XDG_RUNTIME_DIR is NOT read from the compositor's /proc/<pid>/environ -- that value is
+    ## written by the unprivileged owner and was the Whonix/kloak#59 injection vector. Derive it
+    ## instead from the KERNEL-authoritative owner uid of the process: logind/pam_systemd
+    ## guarantees a logged-in session's runtime dir is /run/user/<uid> (a 0700 tmpfs). The uid of
+    ## /proc/<pid> is set by the kernel from the process credentials and cannot be forged by the
+    ## owner, so the derived path is a root-built string over one integer: it cannot carry a
+    ## newline or any other EnvironmentFile metacharacter, and needs no charset validation.
+    ## Map each still-live compositor pid to the runtime dir its KERNEL-CURRENT owner uid owns.
+    ## This is the binding the selection below enforces: a socket is accepted only when it lives
+    ## in the very /run/user/<uid> that its listening pid's uid owns. st_uid is the current euid
+    ## (not SO_PEERCRED's frozen uid), so a compositor that drops privileges after listen() is
+    ## still matched.
+    compositor_pid_to_dir: dict[str, str] = {}
     for pid_str in wl_pid_str_list:
         try:
-            current_process_environ: list[bytes] = (
-                Path(f"/proc/{pid_str}/environ").read_bytes().split(b"\0")
-            )
+            compositor_uid: int = Path(f"/proc/{pid_str}").stat().st_uid
         except Exception:
-            ## Logging not desirable here, process may have terminated.
+            ## Logging not desirable here, process may have terminated. A pid whose /proc entry
+            ## is already gone is NOT added, so a stale socket still reporting that pid (a leaked
+            ## listening fd, or a reused pid) cannot authenticate below.
             continue
-        for current_process_env_var in current_process_environ:
-            if not current_process_env_var.startswith(b"XDG_RUNTIME_DIR="):
-                continue
-            current_process_env_val: bytes = current_process_env_var.split(
-                b"=", maxsplit=1
-            )[1]
-            try:
-                current_process_env_str: str = current_process_env_val.decode(
-                    encoding="utf-8"
-                )
-            except Exception:
-                ## Logging not desirable here, process may have invalid text
-                ## in its environment file.
-                continue
-            if current_process_env_str != "":
-                xdg_runtime_dir_set.add(current_process_env_str)
+        compositor_pid_to_dir[pid_str] = f"/run/user/{compositor_uid}"
+    xdg_runtime_dir_set: set[str] = set(compositor_pid_to_dir.values())
 
     wayland_socket_list: list[tuple[str, str]] = []
     for xdg_runtime_dir in xdg_runtime_dir_set:
@@ -292,14 +320,24 @@ def scan(do_log: bool) -> bool:
         try:
             for xdg_runtime_dir_entry in xdg_runtime_dir_path.iterdir():
                 try:
-                    if not xdg_runtime_dir_entry.is_socket():
-                        continue
+                    ## lstat, NOT is_socket(): is_socket() FOLLOWS a symlink. A real compositor
+                    ## socket is never a symlink, so reject symlinked entries cheaply here. This is
+                    ## a sanity filter, NOT the security boundary -- it does not close the
+                    ## lstat-vs-connect race (connect() on the pathname re-resolves and would follow
+                    ## a symlink swapped in afterwards). The cross-uid hijack is closed by the
+                    ## pid->dir binding at selection time below, which rejects a socket whose
+                    ## listening pid's uid does not own the directory the socket sits in.
+                    entry_mode: int = xdg_runtime_dir_entry.lstat().st_mode
                 except Exception:
-                    ## Logging not desirable here, this can error out if we
-                    ## attempt to determine the file type of a FUSE
-                    ## mountpoint.
+                    ## Logging not desirable here, the entry may have been deleted out from under
+                    ## us, or be an unreadable FUSE mountpoint.
                     continue
-                if not xdg_runtime_dir_entry.name.startswith("wayland-"):
+                if not stat.S_ISSOCK(entry_mode):
+                    continue
+                ## See wayland_display_re: the socket name becomes WAYLAND_DISPLAY in the same
+                ## EnvironmentFile, so require the wayland-<name> shape with a newline-free
+                ## charset rather than a bare startswith (Whonix/kloak#59).
+                if not wayland_display_re.fullmatch(xdg_runtime_dir_entry.name):
                     continue
                 wayland_socket_list.append(
                     (str(xdg_runtime_dir), xdg_runtime_dir_entry.name)
@@ -316,22 +354,36 @@ def scan(do_log: bool) -> bool:
     for wayland_socket_item in wayland_socket_list:
         socket_path: str = str(Path(*wayland_socket_item))
         socket_pid: str | None = query_sock_pid(socket_path)
-        found_compositor: bool = False
         if socket_pid is None:
             continue
 
-        for wl_pid_str in wl_pid_str_list:
-            if wl_pid_str == socket_pid:
-                xdg_runtime_dir_var = wayland_socket_item[0]
-                wayland_display_var = wayland_socket_item[1]
-                found_compositor = True
-                break
-
-        if found_compositor:
-            break
+        ## Accept the socket only when its LISTENING PEER (kernel SO_PEERCRED pid) is a still-live
+        ## active-VT compositor WHOSE OWNER UID OWNS the directory the socket sits in. This pid->dir
+        ## binding is the cross-uid security gate: a decoy -- a symlink an unprivileged owner plants
+        ## in their own 0700 /run/user/<attacker>, or any cross-directory alias, resolving to the
+        ## victim compositor's pid -- is rejected because that pid's uid owns /run/user/<victim>,
+        ## not /run/user/<attacker> where the entry lives. A same-uid owner redirecting kloak within
+        ## their OWN session (swapping their own socket between this check and kloak's later connect)
+        ## is a pre-existing, out-of-scope race: it crosses no privilege boundary (see the module
+        ## docstring on malicious fooling by someone who already owns the session).
+        if compositor_pid_to_dir.get(socket_pid) != wayland_socket_item[0]:
+            continue
+        xdg_runtime_dir_var = wayland_socket_item[0]
+        wayland_display_var = wayland_socket_item[1]
+        break
 
     if xdg_runtime_dir_var is None or wayland_display_var is None:
-        log_error(do_log, "No Wayland compositors found on active VT!")
+        ## A compositor was found on the active VT (wl_pid_str_list is non-empty) but no Wayland
+        ## socket turned up under its derived /run/user/<uid>. The runtime dir is taken from the
+        ## kernel owner uid by design (Whonix/kloak#59); a compositor using a NON-standard
+        ## XDG_RUNTIME_DIR is not supported, since the only source of that path is the
+        ## owner-writable environment that the injection fix deliberately no longer reads.
+        log_error(
+            do_log,
+            "Found a Wayland compositor on the active VT but no socket under its "
+            "/run/user/<uid> runtime directory (a non-standard XDG_RUNTIME_DIR is "
+            "not supported).",
+        )
         return False
 
     try:
@@ -344,9 +396,9 @@ def scan(do_log: bool) -> bool:
             "r+",
             encoding="utf-8",
         ) as output_file:
-            print(f"XDG_RUNTIME_DIR={xdg_runtime_dir_var}", file=output_file)
-            print(f"WAYLAND_DISPLAY={wayland_display_var}", file=output_file)
-            print("KLOAK_EXIT_ON_WL_CONNECT_FAILURE=1", file=output_file)
+            write_env_line(output_file, "XDG_RUNTIME_DIR", xdg_runtime_dir_var)
+            write_env_line(output_file, "WAYLAND_DISPLAY", wayland_display_var)
+            write_env_line(output_file, "KLOAK_EXIT_ON_WL_CONNECT_FAILURE", "1")
     except Exception as e:
         log_error(
             do_log,

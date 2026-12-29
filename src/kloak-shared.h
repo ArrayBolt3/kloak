@@ -5,6 +5,9 @@
  * Code shared between kloak and kloakwl.
  */
 
+#ifndef KLOAK_SHARED_H
+#define KLOAK_SHARED_H
+
 /****************/
 /* Define guard */
 /****************/
@@ -912,3 +915,5 @@ static void *get_msg_from_peer(enum ptc_packet_type *out_type,
   }
   return peer_msg_data;
 }
+
+#endif /* KLOAK_SHARED_H */
